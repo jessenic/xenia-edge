@@ -1800,6 +1800,29 @@ void GuestScheduler::ReportNoProgress() {
           uint32_t(context->last_safepoint_pc), uint32_t(context->lr),
           uint32_t(kpcr->current_irql), uint32_t(context->preempt_requested),
           cpu.ready_summary.load());
+      // The guest call stack: each frame holds its caller's SP at 0(r1) and
+      // its return address 8 bytes below that (the Xbox linkage; the CLR and
+      // its compiled code keep it), so the chain can be walked from r1. A
+      // spinning thread's r1 is read while it runs: a diagnostic, not a
+      // guarantee.
+      uint32_t sp = uint32_t(context->r[1]);
+      std::string chain;
+      for (int depth = 0; depth < 24 && sp; ++depth) {
+        auto* frame = context->TranslateVirtualGPR<xe::be<uint32_t>*>(sp);
+        if (!frame) {
+          break;
+        }
+        uint32_t caller_sp = *frame;
+        if (caller_sp <= sp || caller_sp - sp > 0x100000) {
+          break;
+        }
+        auto* return_slot =
+            context->TranslateVirtualGPR<xe::be<uint32_t>*>(caller_sp - 8);
+        chain +=
+            fmt::format(" {:08X}", return_slot ? uint32_t(*return_slot) : 0);
+        sp = caller_sp;
+      }
+      XELOGW("    stack (return addresses, innermost first):{}", chain);
     } else {
       XELOGW("  CPU {} idle, ready_summary={:#x}", i, cpu.ready_summary.load());
     }
@@ -1886,7 +1909,10 @@ void GuestScheduler::WatchdogLoop() {
       no_progress_ticks_ = 0;
       no_progress_reported_ = false;
     } else if (++no_progress_ticks_ >= kNoProgressReportTicks &&
-               !no_progress_reported_) {
+               (!no_progress_reported_ ||
+                no_progress_ticks_ % kNoProgressRepeatTicks == 0)) {
+      // Repeated so a title that never presents (a console tool) still gets
+      // a dump of where it is once it has hung, not only of its start.
       no_progress_reported_ = true;
       ReportNoProgress();
     }
