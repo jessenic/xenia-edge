@@ -58,6 +58,15 @@ DEFINE_bool(debug, DEFAULT_DEBUG_FLAG,
             "Allow debugging and retain debug information.", "General");
 DEFINE_bool(break_on_start, false, "Break into the debugger on startup.",
             "CPU");
+DEFINE_uint32(trace_define_start, 0,
+              "Log each guest function defined (translated on first use) whose "
+              "address is at or above this: a first-execution trace of a "
+              "module. 0 disables it.",
+              "CPU");
+DEFINE_uint32(trace_define_end, 0,
+              "The end (exclusive) of the address range trace_define_start "
+              "logs.",
+              "CPU");
 
 namespace xe {
 namespace kernel {
@@ -576,6 +585,8 @@ void Processor::InvalidateCodeRange(uint32_t address, uint32_t length) {
     }
   };
   for (Function* function : entry_table_.DeleteRange(address, end)) {
+    XELOGD("InvalidateCodeRange {:08X}+{:X}: dropping {:08X}-{:08X}", address,
+           length, function->address(), function->end_address());
     forget(function);
   }
   // Dynamic code compiled under another name for the same memory, and the
@@ -943,6 +954,11 @@ bool Processor::DemandFunction(Function* function) {
 
     // Before we give the symbol back to the rest, let the debugger know.
     OnFunctionDefined(function);
+    if (cvars::trace_define_start &&
+        function->address() >= cvars::trace_define_start &&
+        function->address() < cvars::trace_define_end) {
+      XELOGI("Defined guest function {:08X}", function->address());
+    }
 
     function->set_status(Symbol::Status::kDefined);
     symbol_status = function->status();

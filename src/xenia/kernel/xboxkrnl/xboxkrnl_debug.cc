@@ -27,7 +27,32 @@ namespace xe {
 namespace kernel {
 namespace xboxkrnl {
 
-void DbgBreakPoint_entry() { xe::debugging::Break(); }
+// A guest that breaks with no debugger attached is as good as dead, so where
+// it came from goes to the log first: the return address and the back chain
+// (caller SP at 0(r1), return address at caller_sp-8).
+void DbgBreakPoint_entry(const ppc_context_t& ctx) {
+  uint32_t sp = uint32_t(ctx->r[1]);
+  std::string chain;
+  for (int depth = 0; depth < 24 && sp; ++depth) {
+    auto* frame = ctx->TranslateVirtualGPR<xe::be<uint32_t>*>(sp);
+    if (!frame) {
+      break;
+    }
+    uint32_t caller_sp = *frame;
+    if (caller_sp <= sp || caller_sp - sp > 0x100000) {
+      break;
+    }
+    auto* return_slot =
+        ctx->TranslateVirtualGPR<xe::be<uint32_t>*>(caller_sp - 8);
+    chain += fmt::format(" {:08X}", return_slot ? uint32_t(*return_slot) : 0);
+    sp = caller_sp;
+  }
+  XELOGE("DbgBreakPoint from lr={:08X}; stack (innermost first):{}",
+         uint32_t(ctx->lr), chain);
+  // The break ends the process with no debugger, before the log would drain.
+  xe::FlushLog();
+  xe::debugging::Break();
+}
 DECLARE_XBOXKRNL_EXPORT2(DbgBreakPoint, kDebug, kStub, kImportant);
 
 // https://msdn.microsoft.com/en-us/library/xcb2z8hs.aspx
