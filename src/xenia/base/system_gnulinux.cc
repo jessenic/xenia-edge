@@ -48,6 +48,9 @@ void LaunchFileExplorer(const std::filesystem::path& path) {
 }
 
 void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
+  if (!LogSimpleMessageBox(type, message)) {
+    return;
+  }
   void* libsdl = dlopen("libSDL3.so.0", RTLD_LAZY | RTLD_LOCAL);
   if (!libsdl) {
     libsdl = dlopen("libSDL3.so", RTLD_LAZY | RTLD_LOCAL);
