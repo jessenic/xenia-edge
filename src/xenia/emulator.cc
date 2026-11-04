@@ -2185,8 +2185,49 @@ bool Emulator::ExceptionCallback(Exception* ex) {
     const uint32_t pc = guest_function->MapMachineCodeToGuestAddress(ex->pc());
     const bool is_store = ex->access_violation_operation() ==
                           Exception::AccessViolationOperation::kWrite;
-    XELOGW("Guest {} at {:08X} faulted at {:08X}, delivering it to the guest",
-           is_store ? "store" : "load", pc, uint32_t(fault_offset));
+    // The back chain (caller SP at 0(r1), return address at caller_sp-8) says
+    // who got there: the guest's own handling of the fault rarely tells.
+    std::string chain;
+    for (uint32_t sp = uint32_t(context->r[1]), depth = 0; depth < 24 && sp;
+         ++depth) {
+      auto* frame = memory()->TranslateVirtual<xe::be<uint32_t>*>(sp);
+      const uint32_t caller_sp = frame ? uint32_t(*frame) : 0;
+      if (caller_sp <= sp || caller_sp - sp > 0x100000) {
+        break;
+      }
+      auto* slot = memory()->TranslateVirtual<xe::be<uint32_t>*>(caller_sp - 8);
+      chain += fmt::format(" {:08X}", slot ? uint32_t(*slot) : 0);
+      sp = caller_sp;
+    }
+    // The integer registers too: what the faulting code was working on (a
+    // MethodDesc in r29, say) is otherwise lost once the guest handles it.
+    std::string regs;
+    for (int i = 0; i < 32; ++i) {
+      regs += fmt::format("{}r{}={:08X}", i % 8 ? " " : "\n  ", i,
+                          uint32_t(context->r[i]));
+    }
+    // And what the argument registers point at (an object's MethodTable and
+    // first fields, a string's length and characters), when readable.
+    for (int i = 3; i <= 10; ++i) {
+      const uint32_t address = uint32_t(context->r[i]);
+      const uint32_t page = address & ~uint32_t(0xFFF);
+      auto* heap = memory()->LookupHeap(page);
+      uint32_t protect = 0;
+      if (!heap || !heap->QueryProtect(page, &protect) ||
+          !(protect & kMemoryProtectRead) || address > 0xFFFFFFE0u ||
+          (address & 0xFFF) > 0xFE0) {
+        continue;
+      }
+      auto* words = memory()->TranslateVirtual<xe::be<uint32_t>*>(address);
+      regs += fmt::format("\n  [r{}]", i);
+      for (int w = 0; w < 8; ++w) {
+        regs += fmt::format(" {:08X}", uint32_t(words[w]));
+      }
+    }
+    XELOGW(
+        "Guest {} at {:08X} faulted at {:08X}, delivering it to the guest; "
+        "stack (innermost first):{}{}",
+        is_store ? "store" : "load", pc, uint32_t(fault_offset), chain, regs);
     pending_data_fault = {this, pc, is_store, uint32_t(fault_offset),
                           std::move(crash_msg)};
     DivertToThunk(ex, &GuestDataFaultThunk);
