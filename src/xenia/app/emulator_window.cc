@@ -762,30 +762,20 @@ void EmulatorWindow::AddLaunchedTitleToLibrary(uint32_t title_id,
     return;
   }
 
-  // Adopt the running title's icon if we have no art yet. The SPA writes it to
-  // the per-title GPD on boot, so a signed-in profile has it by now.
+  // Adopt the running title's icon if we have no art yet, the one from its SPA
+  // that the window shows.
   std::error_code ec;
   if (title_id == 0 ||
       std::filesystem::exists(game_library_->IconPath(*key), ec)) {
     return;
   }
-  auto* xam_state = emulator_->kernel_state()
-                        ? emulator_->kernel_state()->xam_state()
-                        : nullptr;
-  auto* pm = xam_state ? xam_state->profile_manager() : nullptr;
-  if (!pm) {
+  auto* game_info = emulator_->game_info_database();
+  if (!game_info || !game_info->IsValid()) {
     return;
   }
-  for (uint8_t slot = 0; slot < XUserMaxUserCount; ++slot) {
-    auto* profile = pm->GetProfile(slot);
-    if (!profile) {
-      continue;
-    }
-    auto icon = profile->GetTitleIcon(title_id);
-    if (!icon.empty()) {
-      game_library_->SetIcon(*key, icon);
-      break;
-    }
+  auto icon = game_info->GetIcon();
+  if (!icon.empty()) {
+    game_library_->SetIcon(*key, icon);
   }
 }
 
@@ -835,6 +825,16 @@ void EmulatorWindow::OnEmulatorInitialized() {
               ApplyContentVisibility();
             });
       });
+  // Sign-in changes come from the title, the ImGui profiles menu and the wx
+  // menu alike. Deferred, since the ImGui menu signs in while it draws.
+  emulator_->on_signin_changed.AddListener([this]() {
+    app_context_.CallInUIThreadDeferred([this]() {
+      if (game_list_panel_ && !emulator_->is_title_open()) {
+        game_list_panel_->Reload();
+      }
+      RefreshProfileMenu();
+    });
+  });
   emulator_->on_relaunch_failed.AddListener([this]() {
     app_context_.CallInUIThread([this]() { OnLaunchFailed(); });
   });
@@ -2534,7 +2534,7 @@ bool EmulatorWindow::InstallSystemFiles(const std::filesystem::path& zip_path) {
                               wx_window ? wx_window->frame() : nullptr,
                               wxPD_APP_MODAL | wxPD_CAN_ABORT | wxPD_AUTO_HIDE);
     result = ui::InstallSystemFiles(
-        zip_path, emulator_->system_files_path(), emulator_->patches_path(),
+        zip_path, emulator_->system_files_path(),
         [&progress](size_t done, size_t total) {
           return progress.Update(int(done * 100 / total));
         });
@@ -2764,10 +2764,6 @@ void EmulatorWindow::PopulateProfileMenu(ui::MenuItem* parent) {
                     m->Login(this_xuid, this_slot);
                   }
                 }
-                if (game_list_panel_ && !emulator_->is_title_open()) {
-                  game_list_panel_->Reload();
-                }
-                RefreshProfileMenu();
               }));
         }
         entry->AddChild(std::move(login));
@@ -2785,10 +2781,6 @@ void EmulatorWindow::PopulateProfileMenu(ui::MenuItem* parent) {
                   }
                 }
               }
-              if (game_list_panel_ && !emulator_->is_title_open()) {
-                game_list_panel_->Reload();
-              }
-              RefreshProfileMenu();
             });
         auto* logout_ptr = logout.get();
         entry->AddChild(std::move(logout));
@@ -3170,18 +3162,8 @@ void EmulatorWindow::RefreshProfileIcon() {
 
   wxBitmapBundle bundle;
   if (signed_in) {
-    // Try the 64-px tile first, fall back to the 32-px tile (decode_to_bundle
-    // upscales as needed) so a profile that only has a small icon still
-    // shows something instead of the default user art.
-    for (auto tile : {kernel::xam::XTileType::kPersonalGamerTile,
-                      kernel::xam::XTileType::kGamerTile,
-                      kernel::xam::XTileType::kPersonalGamerTileSmall,
-                      kernel::xam::XTileType::kGamerTileSmall}) {
-      bundle = decode_to_bundle(signed_in->GetProfileIcon(tile));
-      if (bundle.IsOk()) {
-        break;
-      }
-    }
+    // decode_to_bundle upscales a 32 px picture.
+    bundle = decode_to_bundle(pm->GetAccountIcon(signed_in->xuid()));
   }
   if (!bundle.IsOk()) {
     bundle = wx_toolbar_state_->profile_default_bundle;

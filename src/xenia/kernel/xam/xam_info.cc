@@ -26,6 +26,7 @@
 #include "xenia/kernel/title_id_utils.h"
 #include "xenia/kernel/user_module.h"
 #include "xenia/kernel/util/shim_utils.h"
+#include "xenia/kernel/xam/system_manifest.h"
 #include "xenia/kernel/xam/title_image_device.h"
 #include "xenia/kernel/xam/xam.h"
 #include "xenia/kernel/xam/xam_content_device.h"
@@ -160,6 +161,26 @@ dword_result_t XamGetLiveHiveValueA_entry(
   }
 }
 DECLARE_XAM_EXPORT1(XamGetLiveHiveValueA, kMisc, kStub);
+
+// Telemetry for Microsoft's servers. No report is made and the other calls skip
+// a null one.
+void XamWebInstrumentationCreateReport_entry(lpstring_t name,
+                                             lpdword_t report_ptr) {
+  if (report_ptr) {
+    *report_ptr = 0;
+  }
+}
+DECLARE_XAM_EXPORT1(XamWebInstrumentationCreateReport, kMisc, kStub);
+
+void XamWebInstrumentationSetUserVar_entry(dword_t report, dword_t var,
+                                           lpvoid_t value) {}
+DECLARE_XAM_EXPORT1(XamWebInstrumentationSetUserVar, kMisc, kStub);
+
+void XamWebInstrumentationSendReport_entry(dword_t report) {}
+DECLARE_XAM_EXPORT1(XamWebInstrumentationSendReport, kMisc, kStub);
+
+void XamWebInstrumentationDestroyReport_entry(lpdword_t report_ptr) {}
+DECLARE_XAM_EXPORT1(XamWebInstrumentationDestroyReport, kMisc, kStub);
 
 dword_result_t XamQueryLiveHiveW_entry(
     lpu16string_t feature_name, lpu16string_t value_ptr,
@@ -470,15 +491,19 @@ static std::string HexBytes(const std::vector<uint8_t>& data,
 
 static constexpr size_t kLaunchDataLogBytes = 64;
 
-dword_result_t XamLoaderSetLaunchData_entry(lpvoid_t data, dword_t size) {
+static void SetLaunchData(const void* data, uint32_t size) {
   auto xam = kernel_state()->GetKernelModule<XamModule>("xam.xex");
   auto& loader_data = xam->loader_data();
-  const uint32_t copy_size = std::min(size.value(), MAX_LAUNCH_DATA_SIZE);
+  const uint32_t copy_size = std::min(size, MAX_LAUNCH_DATA_SIZE);
   loader_data.launch_data_present = size ? true : false;
   loader_data.launch_data.resize(copy_size);
   std::memcpy(loader_data.launch_data.data(), data, copy_size);
-  XELOGI("XamLoaderSetLaunchData: size={} data={}", uint32_t(size),
+  XELOGI("XamLoaderSetLaunchData: size={} data={}", size,
          HexBytes(loader_data.launch_data, kLaunchDataLogBytes));
+}
+
+dword_result_t XamLoaderSetLaunchData_entry(lpvoid_t data, dword_t size) {
+  SetLaunchData(data, size);
   return 0;
 }
 DECLARE_XAM_EXPORT1(XamLoaderSetLaunchData, kNone, kSketchy);
@@ -799,6 +824,27 @@ void XamLoaderLaunchTitleEx_entry(lpstring_t raw_name_ptr,
               flags);
 }
 DECLARE_XAM_EXPORT1(XamLoaderLaunchTitleEx, kNone, kSketchy);
+
+// Launches a system extended partition file, which is how the dashboard starts
+// the Indie Player with an indie game in the launch data.
+X_HRESULT_result_t XdfLaunchNewImageFromCache_entry(lpstring_t name_ptr,
+                                                    lpvoid_t data_ptr,
+                                                    dword_t data_size,
+                                                    dword_t flags) {
+  if (!name_ptr || (data_ptr && !data_size)) {
+    return X_E_INVALIDARG;
+  }
+  const std::string name = name_ptr.value();
+  const std::string path = FindSystemExtFile(name);
+  if (path.empty() || !kernel_state()->file_system()->ResolvePath(path)) {
+    XELOGW("XdfLaunchNewImageFromCache: {} isn't in the system files", name);
+    return X_HRESULT_FROM_WIN32(X_ERROR_NOT_FOUND);
+  }
+  SetLaunchData(data_ptr, data_size);
+  LaunchTitle(path, {}, flags);
+  return X_E_SUCCESS;
+}
+DECLARE_XAM_EXPORT1(XdfLaunchNewImageFromCache, kNone, kImplemented);
 
 void XamLoaderTerminateTitle_entry() { kernel_state()->ExitToDashboard(); }
 DECLARE_XAM_EXPORT1(XamLoaderTerminateTitle, kNone, kSketchy);
@@ -1220,7 +1266,7 @@ DECLARE_XAM_EXPORT1(GetLastError, kNone, kImplemented);
 dword_result_t GetModuleHandleA_entry(lpstring_t module_name) {
   xe::be<uint32_t> module_ptr = 0;
   const X_STATUS error_code = xe::kernel::xboxkrnl::XexGetModuleHandle(
-      module_name.value(), &module_ptr);
+      module_name ? module_name.value() : "", &module_ptr);
 
   if (XFAILED(error_code)) {
     RtlSetLastNTError_entry(error_code);
@@ -1305,36 +1351,47 @@ dword_result_t GetCurrentThreadId_entry() {
 }
 DECLARE_XAM_EXPORT1(GetCurrentThreadId, kNone, kImplemented);
 
-qword_result_t XapiFormatTimeOut_entry(lpqword_t result,
-                                       dword_t dwMilliseconds) {
-  if (dwMilliseconds == -1) {
+// Returns timeout, or null for INFINITE.
+static uint64_t* XapiFormatTimeOut(uint64_t* timeout, uint32_t milliseconds) {
+  if (milliseconds == UINT32_MAX) {
+    return nullptr;
+  }
+  *timeout = static_cast<int64_t>(-10000) * milliseconds;
+  return timeout;
+}
+
+// Returns r3 as the caller passed it, upper half included.
+qword_result_t XapiFormatTimeOut_entry(lpqword_t result, dword_t dwMilliseconds,
+                                       const ppc_context_t& ctx) {
+  uint64_t timeout;
+  if (!XapiFormatTimeOut(&timeout, dwMilliseconds)) {
     return 0;
   }
-
-  *result = static_cast<int64_t>(-10000) * dwMilliseconds;
-  return result.host_address();
+  *result = timeout;
+  return ctx->r[3];
 }
 DECLARE_XAM_EXPORT1(XapiFormatTimeOut, kNone, kImplemented);
 
 dword_result_t WaitForSingleObjectEx_entry(dword_t hHandle,
                                            dword_t dwMilliseconds,
                                            dword_t bAlertable) {
-  // TODO(Gliniak): Figure it out to be less janky.
   uint64_t timeout;
-  uint64_t* timeout_ptr = reinterpret_cast<uint64_t*>(
-      static_cast<uint64_t>(XapiFormatTimeOut_entry(&timeout, dwMilliseconds)));
+  uint64_t* timeout_ptr = XapiFormatTimeOut(&timeout, dwMilliseconds);
+  // The kernel takes alertable as a BOOLEAN.
+  const uint8_t alertable = uint8_t(bAlertable);
 
   X_STATUS result =
-      xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, bAlertable, timeout_ptr);
+      xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, alertable, timeout_ptr);
 
   while (bAlertable && result == X_STATUS_ALERTED) {
     result =
-        xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, bAlertable, timeout_ptr);
+        xboxkrnl::NtWaitForSingleObjectEx(hHandle, 1, alertable, timeout_ptr);
   }
 
-  RtlSetLastNTError_entry(result);
-  result = -1;
-
+  if (int32_t(result) < 0) {
+    RtlSetLastNTError_entry(result);
+    return -1;
+  }
   return result;
 }
 DECLARE_XAM_EXPORT1(WaitForSingleObjectEx, kNone, kImplemented);

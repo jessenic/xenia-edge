@@ -99,7 +99,8 @@ class Emulator {
     return storage_root_ / "system";
   }
 
-  // Folder the patcher applies .patch.toml files from at launch.
+  // Folder of the user's .patch.toml files, including saved copies of bundled
+  // ones.
   std::filesystem::path patches_path() const {
     return storage_root_ / "patches";
   }
@@ -536,6 +537,8 @@ class Emulator {
   xe::Delegate<bool> on_shader_compilation;
   xe::Delegate<> on_patch_apply;
   xe::Delegate<> on_title_name_change;
+  // A user signed in or out, or moved between signed in locally and to Live.
+  xe::Delegate<> on_signin_changed;
   xe::Delegate<> on_terminate;
   xe::Delegate<> on_exit;
 
